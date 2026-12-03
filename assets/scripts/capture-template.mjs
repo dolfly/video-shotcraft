@@ -9,12 +9,17 @@
 // 用法：
 //   node capture-template.mjs
 //
-// 前置条件（三条都是硬前提）：
+// 前置条件（四条都是硬前提）：
 //   1. 目标产品在本地跑起来（CONFIG.BASE 可访问）；
 //   2. npm i puppeteer（本脚本唯一依赖）；
 //   3. 【红线】假数据先注入 —— 截图前页面必须已填充"虚构但真实感"的演示数据。
 //      空库/lorem ipsum 截出来的图直接废片；真实客户数据则不能出片。
 //      先做数据注入（seed 脚本 / fixture 环境），确认页面肉眼可看后再跑本脚本。
+//   4. 同目录的 render-guard.mjs 要一起复制过来（上下文丢失监听 + 空帧门禁都靠它）。
+//
+// 上下文丢失：capture 阶段挂 webglcontextlost 监听（该事件不冒泡，必须 capture），
+// 页面主动 loseContext() 与已恢复的情况不算；一旦丢失，从那一帧起画面全空白，
+// 本脚本非零退出并给出建议开关（--gl=swiftshader，等价 LEMO_ANGLE=swiftshader）。
 //
 // 改造指南：只改下面的 CONFIG。每个 page 条目 = 一个路由；
 // boxes 只记坐标（进 layout.json），cutouts 记坐标 + 存元素 PNG。
@@ -23,6 +28,7 @@ import puppeteer from 'puppeteer';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { WATCH_GL_LOST, glLost, GL_LOST_HELP, softwareGLName, warnSoftwareGL } from './render-guard.mjs';
 
 // ======================================================================
 // CONFIG — 按目标产品修改（下面的值是假想的 "acme-crm" 产品示例）
@@ -41,6 +47,10 @@ const CONFIG = {
 
   // 每页导航完成后的额外静置毫秒数（等字体/异步数据；见 settle()）
   SETTLE_MS: 600,
+
+  // 无头 Chrome 的 ANGLE 后端：'default'（跟随系统）| 'swiftshader'（软件渲染，显式降级，
+  // 会打告警）。等价环境变量 SHOTCRAFT_GL / LEMO_ANGLE。
+  GL: process.env.SHOTCRAFT_GL || process.env.LEMO_ANGLE || 'default',
 
   // 路由清单：每条 = 一个要采集的页面
   PAGES: [
@@ -105,9 +115,30 @@ const layoutPath = path.resolve(here, CONFIG.LAYOUT_JSON);
 fs.mkdirSync(outDir, { recursive: true });
 fs.mkdirSync(path.dirname(layoutPath), { recursive: true });
 
-const browser = await puppeteer.launch();
+const browser = await puppeteer.launch({
+  args: [
+    ...(CONFIG.GL === 'default' ? [] : [`--use-angle=${CONFIG.GL}`]),
+    ...(CONFIG.GL === 'swiftshader' ? ['--enable-unsafe-swiftshader'] : []),
+  ],
+});
 const page = await browser.newPage();
 await page.setViewport(CONFIG.VIEWPORT);
+await page.evaluate(WATCH_GL_LOST);
+if (CONFIG.GL === 'swiftshader') {
+  console.error('⚠️  降级：已按 CONFIG.GL=swiftshader 启动（软件渲染）。能出片但明显更慢。');
+}
+warnSoftwareGL(await softwareGLName(page));
+
+// 上下文丢失即废片：关浏览器、非零退出，不留下半成品素材
+const failGl = (where) => {
+  console.error(`✗ capture 失败：${where} 检测到 WebGL 上下文丢失`);
+  console.error(`  ${GL_LOST_HELP}`);
+  browser.close().finally(() => process.exit(1));
+};
+const guardGl = async (where) => {
+  const lost = await glLost(page);
+  if (lost) failGl(`${where}（${lost}）`);
+};
 
 // 等字体加载完再静置片刻——避免截到 FOUT/骨架屏
 const settle = async () => {
@@ -134,6 +165,7 @@ for (const pg of CONFIG.PAGES) {
 
   // ---- 1. 全页 2x 截图 ----
   await page.screenshot({ path: `${outDir}/${pg.name}-full.png`, fullPage: true });
+  await guardGl(`截图 ${pg.name}-full`);
   console.log(`captured ${pg.name}-full`, entry.pageH);
 
   // ---- 2. boxes：只记坐标 ----
@@ -175,6 +207,7 @@ for (const pg of CONFIG.PAGES) {
         continue;
       }
       entry.cutouts.push({ file, ...bb });
+      await guardGl(`cutout ${file}`);
       console.log(`  captured ${file}`, bb);
     }
     if (picked.length === 0) console.log(`  cutout miss ${c.name} (no match: ${c.selector})`);
@@ -186,6 +219,7 @@ for (const pg of CONFIG.PAGES) {
     if (did) {
       await new Promise((r) => setTimeout(r, pg.interactWaitMs ?? 800));
       await page.screenshot({ path: `${outDir}/${pg.name}-after.png`, fullPage: true });
+      await guardGl(`截图 ${pg.name}-after`);
       entry.afterPageH = await page.evaluate(() => document.documentElement.scrollHeight);
       console.log(`captured ${pg.name}-after`);
     }
@@ -197,6 +231,7 @@ for (const pg of CONFIG.PAGES) {
       document.querySelectorAll(sel).forEach((el) => { el.style.visibility = 'hidden'; });
     }, pg.hideForEmptyPlate);
     await page.screenshot({ path: `${outDir}/${pg.name}-empty.png`, fullPage: true });
+    await guardGl(`截图 ${pg.name}-empty`);
     console.log(`captured ${pg.name}-empty`);
     // 复原，避免影响同页后续步骤（当前实现里本步骤已是该页最后一步）
     await page.evaluate((sel) => {

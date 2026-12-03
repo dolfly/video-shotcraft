@@ -39,6 +39,35 @@
 
 ---
 
+## 渲染门禁与降级口径（阶段 4–7 共用）
+
+截图式/逐帧渲染必须先过门禁再进入下一步。`assets/scripts/render-guard.mjs` 零新依赖
+（node + ffmpeg 的 blackframe/entropy + 本机 Chrome），两条检查项：
+
+1. **WebGL 上下文丢失**：capture 阶段监听 `webglcontextlost`（该事件不冒泡，必须
+   `capture: true`）；页面主动 `WEBGL_lose_context.loseContext()`（three.js
+   `forceContextLoss()` 同路径）与已 `webglcontextrestored` 的不算；抓帧循环每 N 帧
+   （默认 3）轮询一次。
+2. **空帧/异常帧**：纯黑占比 ≥95% 或归一化熵 ≤0.02（全同色）判失败，保留样张。
+
+失败语义：非零退出 + 报错含帧号、worker、建议开关；不留半成品文件；临时目录清理。
+`render` 子命令把渲染先落到临时文件，门禁过了才 rename 到 `--out`。
+
+```bash
+node assets/scripts/render-guard.mjs check out/promo.mp4            # 成片 / 帧目录
+node assets/scripts/render-guard.mjs render --out out/promo.mp4 -- \
+  npx remotion render src/index.ts <Comp>                          # 包一层渲染
+node assets/scripts/render-guard.mjs capture --page <url> --frames 30 \
+  --eval 'window.render(t)' --out out/frames                       # 自建抓帧循环
+```
+
+**降级口径**：`--gl=swiftshader`（等价 `LEMO_ANGLE=swiftshader` / `SHOTCRAFT_GL=swiftshader`）
+是显式降级——软件渲染，能出片但明显更慢。降级必须在日志里打出 `⚠️  降级` 告警，
+并在交付说明里写明；默认 `default` 跟随系统 GPU，不传 `--use-angle`。虚拟机 / CI 上
+默认后端拿不到 GPU 时 Chrome 会建好上下文又立刻丢掉，正是门禁要拦的场景。
+
+---
+
 ## 阶段 0：产品理解与执行约束
 
 在写视频代码或采集最终素材前，只读检查项目的定位、主要功能、页面状态、视觉
@@ -223,10 +252,13 @@ tokens、启动方式和数据风险。根据项目证据和用户已有描述�
    完成即跑 `npx remotion still src/index.ts <Comp> out/qa/<name>.png
    --frame=<N>`，自己肉眼检查构图/穿帮/文字锐度后才算完成。
    静帧产物按迭代版本归档 `out/qa/`，用户贴帧反馈时可直接对号。
-4. **每轮修改后整片渲染**：`npx remotion render src/index.ts <Comp>
+4. **每轮修改后整片渲染（先过门禁）**：`npx remotion render src/index.ts <Comp>
    out/promo.mp4`，再用 `ffmpeg -i out/promo.mp4 -vf "select=eq(n,…)"`
    从成片抽关键帧回看。实际形态是"改哪个镜头就 still 哪几帧，
    然后整片重渲"，成本可接受且杜绝接缝意外。
+   渲染命令用门禁包一层，空帧/上下文丢失直接判失败、不落半成品：
+   `node assets/scripts/render-guard.mjs render --out out/promo.mp4 -- npx remotion render …`
+   （口径见「渲染门禁与降级口径」一节）。
 5. 像素级自检备小工具：裁剪放大看文字锐度（crop）、两帧像素 diff、
    量元素 bbox 对构图。
 6. **确定性渲染铁律**：禁 `Date.now()` / `Math.random()` / 无参 `new Date()`。
@@ -325,7 +357,8 @@ CC BY 素材的署名随交付提供，发布时进入说明或成片署名。
 
 **具体操作**：
 
-1. 全片渲染最新版，ffmpeg 抽全部关键帧（每镜头至少：入场中、
+1. 全片渲染最新版（渲染命令前挂门禁：`node assets/scripts/render-guard.mjs render --out <成片> -- npx remotion render …`；
+   上下文丢失或空帧直接判失败，不进终检），ffmpeg 抽全部关键帧（每镜头至少：入场中、
    动作峰值、落定后三帧）。配了 BGM 的片子在此处就渲出两版——带 BGM 版
    和无 BGM 版（保留 SFX），无 BGM 版靠阶段 6 预留的 `bgm` inputProp
    从同一时间线渲出：写一个 `props-nobgm.json`（内容 `{"bgm":false}`）
