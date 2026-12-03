@@ -187,3 +187,31 @@ jobs:
           # template dependencies resolvable from those source directories.
           ln -s template/node_modules node_modules
           python3 assets/scripts/smoke-render-demos.py
+
+  render-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: render-guard pure functions
+        run: |
+          npm ci
+          npx vitest run assets/scripts/render_guard.test.mjs
+      - name: Install FFmpeg and a headless Chrome
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          # Test-infra download only: no new repo dependency is added.
+          npx --yes @puppeteer/browsers@2 install chrome-headless-shell@stable
+      - name: Template dependencies (for the real-render regression)
+        run: cd template && npm ci
+      - name: End-to-end regressions (blank frames, context loss, real render)
+        env:
+          SHOTCRAFT_REQUIRE_CHROME: '1'
+        run: |
+          export SHOTCRAFT_CHROME="$(find "$HOME/.cache/puppeteer" -name chrome-headless-shell -type f | head -1)"
+          echo "SHOTCRAFT_CHROME=$SHOTCRAFT_CHROME"
+          python3 -m unittest discover -s assets/scripts -p 'test_render_guard.py' -v

@@ -98,6 +98,46 @@ Agent 必须继续给出镜头顺序、时长、具体画面、页面状态、�
 SFX；只有完整分镜确认后才进入最终素材采集。用户从 Gallery 复制镜头名时，只需
 提供卡名或“卡名 · 样式名”，Agent 负责读取本地配方卡和 demo 源码。
 
+## 渲染门禁（WebGL 上下文丢失 + 空帧）
+
+截图式/逐帧渲染有一类"退出码 0 但片子是废的"事故：无头浏览器里的 WebGL 上下文被 GPU
+丢掉后，页面还活着、抓帧循环照跑，但从那一帧起每一帧都是空白；渲染进程正常退出，
+成片是一段黑片，流水线判成功。`assets/scripts/render-guard.mjs` 是这条链路的出片门禁，
+零新依赖（node + ffmpeg 的 blackframe/entropy + 本机 Chrome）。
+
+三条硬语义：
+
+1. **上下文丢失即失败**。capture 阶段挂 `webglcontextlost` 监听（该事件不冒泡，必须
+   capture）；页面自己通过 `WEBGL_lose_context.loseContext()` 放掉的上下文（three.js
+   `forceContextLoss()` 走的就是它）和已经 `webglcontextrestored` 的不算；抓帧循环里
+   每 N 帧（默认 3）轮询一次。
+2. **空帧/异常帧即失败**。纯黑占比 ≥95% 或归一化熵 ≤0.02（全同色）判失败；失败时
+   保留样张到 `<输入>-guard-samples/`，报告里写样张路径。
+3. **失败不留半成品**。非零退出，报错含帧号、worker、建议开关；临时目录清理；`render`
+   子命令先渲到临时文件，门禁过了才 rename 到 `--out`。
+
+```bash
+# 成片或帧目录
+node assets/scripts/render-guard.mjs check out/promo.mp4
+# 抓帧 + 上下文监听（--eval 每帧在页面里执行，t 为帧序号）
+node assets/scripts/render-guard.mjs capture --page http://localhost:3000 --frames 30 \
+  --eval 'window.render(t)' --out out/frames
+# 包一层渲染命令：门禁过了才落盘
+node assets/scripts/render-guard.mjs render --out out/promo.mp4 -- \
+  npx remotion render src/index.ts AiflPromo
+```
+
+退出码：0 通过 / 1 门禁命中 / 2 用法或环境错误。
+
+### 降级口径（必须显式、必须告警）
+
+`--gl=swiftshader`（等价环境变量 `LEMO_ANGLE=swiftshader` / `SHOTCRAFT_GL=swiftshader`）
+是**显式降级**：改用软件渲染（SwiftShader）出片，能出但明显更慢。任何降级都必须在
+日志里看到 `⚠️  降级` 告警；没有告警的降级视为配置错误。默认 `default` 不传
+`--use-angle`，跟随系统 GPU。虚拟机 / CI runner 上默认后端常常拿不到可用 GPU，
+Chrome 建好上下文又立刻丢掉——这正是本门禁要拦的场景；按提示加 `--gl=swiftshader`
+重渲，并在交付说明里写明"本次为软件渲染降级"。
+
 ## 核心理念
 
 1. **复刻既有页面必须用真实截图；手搓 UI 限非复刻场景，且质量与表达
@@ -245,7 +285,9 @@ node workbench/scripts/open.mjs <成片工程目录>   # 链接工程 → 起 de
   FlashCut、Caption、FlatPanel、VerticalTicker（3D 无限滚动墙）、
   helpers(rand/shake/camera/motion)。FlatPanel 与 helpers/camera 需要
   `three` + `@react-three/fiber` + `@remotion/three` 依赖，其余仅需 remotion。
-- `assets/scripts/capture-template.mjs` 复制后改顶部 CONFIG（BASE/路由/选择器）。
+- `assets/scripts/capture-template.mjs` 复制后改顶部 CONFIG（BASE/路由/选择器）；
+  **同目录的 `render-guard.mjs` 必须一起复制**——抓帧时的 WebGL 上下文丢失监听与
+  空帧门禁都在它里面（见「渲染门禁」一节）。
 - **SFX 直接使用 Freesound**：读 `references/sfx-sourcing.md`，用
   `assets/scripts/sfx-source.py` 搜索、下载到当前视频工程 `public/audio/sfx/`。
   默认 CC0，允许署名时可选 CC BY；下载时复核详情页许可，自动生成来源清单、
@@ -269,6 +311,11 @@ node workbench/scripts/open.mjs <成片工程目录>   # 链接工程 → 起 de
     带时长导出 demo 的首帧断言不崩（需 `cd template && npm ci` +
     motion-blur，详见 `demos/README.md` 测试与验证一节）。
   - Freesound 离线回归：`python3 -m unittest discover -s assets/scripts -p "test_sfx_source.py"`（许可、来源保存、失败处理和音频测量）。
+  - 渲染门禁：`npx vitest run assets/scripts/render_guard.test.mjs`（帧名解析/单帧判定/汇总的
+    纯函数）+
+    `python3 -m unittest discover -s assets/scripts -p 'test_render_guard.py'`（ffmpeg 造
+    空白/正常样本走 check 与 render 子命令；有 Chrome 时再跑 capture 的强制丢上下文用例，
+    无 Chrome 自动跳过，CI 用 `SHOTCRAFT_REQUIRE_CHROME=1` 强制）。
   - CI（`pr-checks.yml`）已自动跑：tsc 严格编译全部 demo + vitest + 冒烟渲染。
 - `jianying-export/` 剪映工程导出模块：`mac_draft.py`（Mac 剪映 11.2
   实测通过）、`windows_draft.py`（按上游支持路径实现，未真机验证）、
